@@ -1,13 +1,12 @@
-# HelpDesk TI · versão em microsserviços (Versão 2 · PostgreSQL por serviço)
+# HelpDesk TI · versão em microsserviços (PostgreSQL por serviço)
 
-> **Esta é a Versão 2** de 4 (veja [COMPARACAO.md](COMPARACAO.md)). Em relação à Versão 1, cada
-> serviço tem o **seu próprio servidor PostgreSQL**, numa **rede exclusiva** só com ele: os outros
+> Cada serviço tem o **seu próprio servidor PostgreSQL**, numa **rede exclusiva** só com ele: os outros
 > serviços não conseguem nem encontrar esse banco. As senhas dos bancos são geradas na primeira
 > subida e lidas de arquivo (nunca ficam no código nem no `docker-compose.yml`).
 
-> 🎥 **Vídeo de demonstração:** COLE_AQUI_O_LINK_DO_VIDEO
+> 🎥 **Vídeo de demonstração:** https://youtu.be/F-M-UGrLtmA
 >
-> Aluno: José Lucas Luiz da Silva · Arquitetura de Software · Prof. Filipe Cavalcante
+> Aluno: Luan Feitosa Santos · Arquitetura de Software · Prof. Filipe Cavalcante
 
 Sistema de chamados de TI (no estilo de um GLPI simplificado), feito em **Python + FastAPI**.
 O ponto de partida era um **monólito** (uma aplicação, um banco, uma implantação). Aqui ele foi
