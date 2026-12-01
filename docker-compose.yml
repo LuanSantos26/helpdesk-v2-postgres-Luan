@@ -1,22 +1,286 @@
+# HelpDesk TI em microsserviços.
+#   docker compose up --build      -> sobe tudo
+#   docker compose ps              -> mostra os contêineres
+#   docker compose stop inventario -> derruba só o Inventário (teste de falha)
+#
+# VERSÃO 2: um PostgreSQL por serviço, cada um numa rede própria.
+# Só o gateway publica porta para fora do Docker (127.0.0.1:8000).
+# Cada banco fica numa rede exclusiva com o seu serviço: o Chamados não
+# consegue nem *encontrar* o banco de Usuários na rede (isolamento físico).
+
+x-protecoes: &protecoes
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+
+x-ambiente: &ambiente
+  # O segredo dos tokens vem do .env (JWT_SEGREDO) ou, se não houver, do arquivo
+  # gerado pelo contêiner "segredos" na primeira subida. Nunca do código.
+  JWT_SEGREDO_ARQUIVO: /run/segredos/jwt
+  DOCS: ${DOCS:-1}
+  TOKEN_MINUTOS: ${TOKEN_MINUTOS:-60}
+
+x-postgres: &postgres
+  image: postgres:17-alpine
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  shm_size: 128mb
+
 services:
-  helpdesk:
-    build: .
-    ports:
-      - "127.0.0.1:8000:8000"   # só acessível pelo próprio computador
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DADOS_EXEMPLO: ${DADOS_EXEMPLO:-1}
-    volumes:
-      - dados:/dados
-    read_only: true
-    tmpfs:
-      - /tmp
+  # Roda uma vez e termina: gera um segredo aleatório para os tokens, se ainda não existir.
+  segredos:
+    image: python:3.12-slim
+    network_mode: none
     security_opt:
       - no-new-privileges:true
-    cap_drop:
-      - ALL
+    volumes:
+      - segredos:/run/segredos
+    command:
+      - python
+      - -c
+      - |
+        import os, pathlib, secrets
+        pasta = pathlib.Path("/run/segredos")
+        # jwt: lido só pelos serviços (usuário 10001)
+        # senha-<banco>: lida pelo serviço (10001, dono) e pelo PostgreSQL (grupo 70 na imagem alpine)
+        for nome, grupo, modo in [("jwt", 10001, 0o400)] + [
+            (f"senha-{b}", 70, 0o440) for b in ("usuarios", "inventario", "chamados", "notificacoes")
+        ]:
+            arquivo = pasta / nome
+            if not arquivo.exists():
+                arquivo.write_text(secrets.token_urlsafe(48))
+                print(f"Segredo {nome} gerado.")
+            os.chown(arquivo, 10001, grupo)
+            arquivo.chmod(modo)
 
+  # Fila de eventos (Redis Streams) e contador de tentativas de login
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - fila:/data
+    networks: [interna]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bd-usuarios:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: usuarios
+      POSTGRES_USER: usuarios
+      POSTGRES_PASSWORD_FILE: /run/segredos/senha-usuarios
+    volumes:
+      - banco-usuarios:/var/lib/postgresql/data
+      - segredos:/run/segredos:ro
+    networks: [rede-usuarios]
+    depends_on:
+      segredos:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U usuarios -d usuarios"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bd-inventario:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: inventario
+      POSTGRES_USER: inventario
+      POSTGRES_PASSWORD_FILE: /run/segredos/senha-inventario
+    volumes:
+      - banco-inventario:/var/lib/postgresql/data
+      - segredos:/run/segredos:ro
+    networks: [rede-inventario]
+    depends_on:
+      segredos:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventario -d inventario"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bd-chamados:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: chamados
+      POSTGRES_USER: chamados
+      POSTGRES_PASSWORD_FILE: /run/segredos/senha-chamados
+    volumes:
+      - banco-chamados:/var/lib/postgresql/data
+      - segredos:/run/segredos:ro
+    networks: [rede-chamados]
+    depends_on:
+      segredos:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chamados -d chamados"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bd-notificacoes:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: notificacoes
+      POSTGRES_USER: notificacoes
+      POSTGRES_PASSWORD_FILE: /run/segredos/senha-notificacoes
+    volumes:
+      - banco-notificacoes:/var/lib/postgresql/data
+      - segredos:/run/segredos:ro
+    networks: [rede-notificacoes]
+    depends_on:
+      segredos:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notificacoes -d notificacoes"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  usuarios:
+    <<: *protecoes
+    build:
+      context: .
+      dockerfile: servicos/usuarios/Dockerfile
+    environment:
+      <<: *ambiente
+      DATABASE_URL: postgresql+psycopg://usuarios@bd-usuarios:5432/usuarios
+      BANCO_SENHA_ARQUIVO: /run/segredos/senha-usuarios
+      REDIS_URL: redis://redis:6379/0
+      DADOS_EXEMPLO: ${DADOS_EXEMPLO:-1}
+      SENHA_EXEMPLO: ${SENHA_EXEMPLO:-Helpdesk2026}
+    volumes:
+      - segredos:/run/segredos:ro
+    networks: [interna, rede-usuarios]
+    depends_on:
+      bd-usuarios:
+        condition: service_healthy
+      segredos:
+        condition: service_completed_successfully
+
+  inventario:
+    <<: *protecoes
+    build:
+      context: .
+      dockerfile: servicos/inventario/Dockerfile
+    environment:
+      <<: *ambiente
+      DATABASE_URL: postgresql+psycopg://inventario@bd-inventario:5432/inventario
+      BANCO_SENHA_ARQUIVO: /run/segredos/senha-inventario
+      DADOS_EXEMPLO: ${DADOS_EXEMPLO:-1}
+    volumes:
+      - segredos:/run/segredos:ro
+    networks: [interna, rede-inventario]
+    depends_on:
+      bd-inventario:
+        condition: service_healthy
+      segredos:
+        condition: service_completed_successfully
+
+  chamados:
+    <<: *protecoes
+    build:
+      context: .
+      dockerfile: servicos/chamados/Dockerfile
+    environment:
+      <<: *ambiente
+      DATABASE_URL: postgresql+psycopg://chamados@bd-chamados:5432/chamados
+      BANCO_SENHA_ARQUIVO: /run/segredos/senha-chamados
+      USUARIOS_URL: http://usuarios:8000
+      INVENTARIO_URL: http://inventario:8000
+      REDIS_URL: redis://redis:6379/0
+      TIMEOUT_SEGUNDOS: ${TIMEOUT_SEGUNDOS:-2}
+      DADOS_EXEMPLO: ${DADOS_EXEMPLO:-1}
+    volumes:
+      - segredos:/run/segredos:ro
+    networks: [interna, rede-chamados]
+    # Não depende de Usuários nem de Inventário para subir: se eles estiverem
+    # fora, o Chamados sobe e responde 503 só nas operações que precisam deles.
+    depends_on:
+      bd-chamados:
+        condition: service_healthy
+      segredos:
+        condition: service_completed_successfully
+
+  notificacoes:
+    <<: *protecoes
+    build:
+      context: .
+      dockerfile: servicos/notificacoes/Dockerfile
+    environment:
+      <<: *ambiente
+      DATABASE_URL: postgresql+psycopg://notificacoes@bd-notificacoes:5432/notificacoes
+      BANCO_SENHA_ARQUIVO: /run/segredos/senha-notificacoes
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - segredos:/run/segredos:ro
+    networks: [interna, rede-notificacoes]
+    depends_on:
+      bd-notificacoes:
+        condition: service_healthy
+      segredos:
+        condition: service_completed_successfully
+
+  gateway:
+    <<: *protecoes
+    build:
+      context: .
+      dockerfile: servicos/gateway/Dockerfile
+    environment:
+      <<: *ambiente
+    ports:
+      - "127.0.0.1:8000:8000"   # o único ponto exposto, e só para o próprio computador
+    volumes:
+      - segredos:/run/segredos:ro
+    networks: [interna, publica]
+    depends_on:
+      segredos:
+        condition: service_completed_successfully
+      usuarios:
+        condition: service_started
+      inventario:
+        condition: service_started
+      chamados:
+        condition: service_started
+      notificacoes:
+        condition: service_started
+
+networks:
+  interna:
+    internal: true   # sem acesso à internet e sem portas publicadas
+  publica: {}
+  # Uma rede exclusiva por par serviço + banco
+  rede-usuarios:
+    internal: true
+  rede-inventario:
+    internal: true
+  rede-chamados:
+    internal: true
+  rede-notificacoes:
+    internal: true
+
+# Um volume por banco PostgreSQL: nenhum serviço enxerga o banco do outro
 volumes:
-  dados:
+  banco-usuarios:
+  banco-inventario:
+  banco-chamados:
+  banco-notificacoes:
+  fila:
+  segredos:
